@@ -33,6 +33,7 @@ from pathlib import Path
 DEFAULT_HOST = "https://app.terraform.io"
 DEFAULT_PAGE_SIZE = 100
 RETRY_STATUS = {429, 500, 502, 503, 504}
+API_ERRORS = (urllib.error.HTTPError, urllib.error.URLError, http.client.HTTPException, OSError)
 
 
 def die(msg, code=2):
@@ -73,12 +74,15 @@ class Client:
         return 2 ** attempt
 
     def request(self, url, accept="application/json"):
-        """GET a URL into bytes, retrying transient errors and short reads."""
-        req = urllib.request.Request(url, headers={
-            "Authorization": f"Bearer {self.token}",
-            "Accept": accept,
-            "User-Agent": "tfc-state-export/1.0",
-        })
+        """GET a URL into bytes, retrying transient errors and short reads.
+
+        The API token is only attached for our own API host; a presigned or
+        redirected object-storage URL from another host needs no token.
+        """
+        headers = {"Accept": accept, "User-Agent": "tfc-state-export/1.0"}
+        if urllib.parse.urlparse(url).netloc == self.netloc:
+            headers["Authorization"] = f"Bearer {self.token}"
+        req = urllib.request.Request(url, headers=headers)
         for attempt in range(self.retries + 1):
             try:
                 with self.opener.open(req, timeout=self.timeout) as r:
@@ -166,6 +170,7 @@ def list_state_versions(client, org, ws_name):
     items = list(client.paginate("/api/v2/state-versions", {
         "filter[organization][name]": org,
         "filter[workspace][name]": ws_name,
+        "filter[status]": "finalized",
     }))
     items.sort(key=lambda s: (int(s["attributes"].get("serial") or 0),
                               s["attributes"].get("created-at") or ""))
@@ -177,6 +182,70 @@ def write_manifest(path, manifest):
     tmp = path.with_suffix(path.suffix + ".part")
     tmp.write_text(json.dumps(manifest, indent=2) + "\n")
     tmp.replace(path)
+
+
+def build_plan(client, args, patterns, manifest):
+    """Discover every state version to fetch before downloading anything."""
+    plan = []
+    failures = 0
+    matched = 0
+
+    for org in args.org:
+        started = time.monotonic()
+        try:
+            workspaces = list_workspaces(client, org, patterns)
+        except API_ERRORS as e:
+            failures += 1
+            print(f"[fail] {org}: listing workspaces failed: {e}", file=sys.stderr)
+            manifest["workspaces"].append({
+                "organization": org, "action": "failed", "error": str(e),
+            })
+            continue
+        if not workspaces:
+            print(f"[warn] {org}: no workspaces matched {patterns}", file=sys.stderr)
+            continue
+        matched += len(workspaces)
+        print(f"discovered {org}: {len(workspaces)} workspace(s) ({time.monotonic() - started:.1f}s)")
+
+        for ws_id, ws_name in sorted(workspaces, key=lambda w: w[1]):
+            try:
+                versions = list_state_versions(client, org, ws_name)
+            except API_ERRORS as e:
+                failures += 1
+                manifest["workspaces"].append({
+                    "organization": org, "workspace": ws_name,
+                    "workspace_id": ws_id, "action": "failed", "error": str(e),
+                })
+                print(f"[fail] {org}/{ws_name}: listing state versions failed: {e}",
+                      file=sys.stderr)
+                continue
+            for sv in versions[-args.latest:]:
+                a = sv["attributes"]
+                serial = a.get("serial")
+                serial = "unknown" if serial is None else serial
+                created = a.get("created-at") or ""
+                stamp = "".join(c for c in created[:19] if c.isdigit()) + "Z"
+                dest = (args.output / org / ws_name
+                        / f"{org}_{ws_name}_serial-{serial}_{stamp}_{sv['id']}.tfstate")
+                # IBM Support's procedure (ibm17263856) downloads the state via
+                # /api/state-versions/<sv-id>/hosted_state; the API also hands
+                # out that URL as hosted-state-download-url.
+                url = (a.get("hosted-state-download-url")
+                       or f"{client.host}/api/state-versions/{sv['id']}/hosted_state")
+                plan.append({
+                    "organization": org,
+                    "workspace": ws_name,
+                    "workspace_id": ws_id,
+                    "state_version_id": sv["id"],
+                    "serial": serial,
+                    "created_at": created,
+                    "terraform_version": a.get("terraform-version"),
+                    "path": str(dest),
+                    "_dest": dest,
+                    "_url": url,
+                    "action": None,
+                })
+    return plan, failures, matched
 
 
 def main():
@@ -215,9 +284,9 @@ def main():
         die("--latest must be 1 or more")
 
     patterns = args.workspace or ["*"]
+    args.output = Path(args.output).expanduser()
     client = Client(args.host, load_token(args), args.page_size, args.timeout, args.retries)
 
-    out_root = Path(args.output).expanduser()
     manifest = {
         "host": client.host,
         "organizations": args.org,
@@ -225,94 +294,64 @@ def main():
         "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "workspaces": [],
     }
-    total = downloaded = skipped = failed = 0
-    matched = 0
 
-    for org in args.org:
-        try:
-            workspaces = list_workspaces(client, org, patterns)
-        except (urllib.error.HTTPError, urllib.error.URLError, OSError) as e:
-            failed += 1
-            print(f"[fail] {org}: listing workspaces failed: {e}", file=sys.stderr)
-            manifest["workspaces"].append({
-                "organization": org, "action": "failed", "error": str(e),
-            })
-            continue
-        if not workspaces:
-            print(f"[warn] {org}: no workspaces matched {patterns}", file=sys.stderr)
-            continue
-        matched += len(workspaces)
-
-        for ws_id, ws_name in sorted(workspaces, key=lambda w: w[1]):
-            try:
-                versions = list_state_versions(client, org, ws_name)
-            except (urllib.error.HTTPError, urllib.error.URLError, OSError) as e:
-                failed += 1
-                manifest["workspaces"].append({
-                    "organization": org, "workspace": ws_name,
-                    "workspace_id": ws_id, "action": "failed", "error": str(e),
-                })
-                print(f"[fail] {org}/{ws_name}: listing state versions failed: {e}",
-                      file=sys.stderr)
-                continue
-            total += len(versions)
-            versions = versions[-args.latest:]
-            for sv in versions:
-                a = sv["attributes"]
-                serial = a.get("serial", "unknown")
-                created = a.get("created-at") or ""
-                stamp = "".join(c for c in created[:19] if c.isdigit()) + "Z"
-                dest = (out_root / org / ws_name
-                        / f"{org}_{ws_name}_serial-{serial}_{stamp or 'unknown'}_{sv['id']}.tfstate")
-                entry = {
-                    "organization": org,
-                    "workspace": ws_name,
-                    "workspace_id": ws_id,
-                    "state_version_id": sv["id"],
-                    "serial": serial,
-                    "created_at": created,
-                    "terraform_version": a.get("terraform-version"),
-                    "size": a.get("size"),
-                    "path": str(dest),
-                    "action": None,
-                }
-                url = a.get("hosted-state-download-url")
-                try:
-                    if not url and not args.dry_run:
-                        full = client.get_json(f"/api/v2/state-versions/{sv['id']}")
-                        url = full["data"]["attributes"].get("hosted-state-download-url")
-                    if not url:
-                        entry["action"] = "no-hosted-state"
-                        print(f"[skip] {org}/{ws_name} serial {serial}: no hosted state download URL")
-                    elif args.dry_run:
-                        entry["action"] = "would-download"
-                        print(f"[dry-run] {org}/{ws_name} serial {serial} -> {dest}")
-                    elif dest.exists() and not args.overwrite:
-                        entry["action"] = "exists"
-                        skipped += 1
-                        print(f"[skip] {org}/{ws_name} serial {serial}: {dest} already exists")
-                    else:
-                        client.download(url, dest)
-                        entry["action"] = "downloaded"
-                        downloaded += 1
-                        print(f"[ok] {org}/{ws_name} serial {serial} -> {dest} ({dest.stat().st_size} bytes)")
-                except (urllib.error.HTTPError, urllib.error.URLError, OSError, ValueError) as e:
-                    entry["action"] = "failed"
-                    entry["error"] = str(e)
-                    failed += 1
-                    print(f"[fail] {org}/{ws_name} serial {serial}: {e}", file=sys.stderr)
-                manifest["workspaces"].append(entry)
-
-    if not matched and not manifest["workspaces"]:
+    print("phase 1/2: discovering state versions ...")
+    plan, failures, matched = build_plan(client, args, patterns, manifest)
+    if not matched and not plan:
         die(f"no workspaces in {args.org} matched {patterns}", code=1)
 
-    manifest_path = out_root / "manifest.json"
-    if not args.dry_run:
-        write_manifest(manifest_path, manifest)
-        print(f"\nmanifest: {manifest_path}")
-    print(f"state versions seen: {total}, downloaded: {downloaded}, "
-          f"skipped: {skipped}, failed: {failed}, dry-run: {args.dry_run}")
-    if failed:
+    todo = []
+    for entry in plan:
+        if entry["_dest"].exists() and not args.overwrite:
+            entry["action"] = "exists"
+        else:
+            todo.append(entry)
+
+    print(f"plan: {len(plan)} state version(s) found, {len(todo)} to download, "
+          f"{len(plan) - len(todo)} already present")
+    print(f"output: {args.output}")
+    if args.dry_run:
+        for entry in plan:
+            print(f"[dry-run] {entry['organization']}/{entry['workspace']} "
+                  f"serial {entry['serial']} -> {entry['path']}")
+        manifest["workspaces"] = plan
+        print(f"\nstate versions seen: {len(plan)}, would download: {len(todo)}, "
+              f"already present: {len(plan) - len(todo)}, dry-run: True")
+        return
+
+    print(f"phase 2/2: downloading {len(todo)} file(s) ...")
+    started = time.monotonic()
+    downloaded = 0
+    total = len(todo)
+    for index, entry in enumerate(todo, 1):
+        label = f"{entry['organization']}/{entry['workspace']} serial {entry['serial']}"
+        pct = 100.0 * index / total if total else 100.0
+        try:
+            client.download(entry["_url"], entry["_dest"])
+            entry["action"] = "downloaded"
+            downloaded += 1
+            print(f"[{index}/{total} {pct:5.1f}%] ok {label} "
+                  f"({entry['_dest'].stat().st_size} bytes) -> {entry['path']}")
+        except (*API_ERRORS, ValueError) as e:
+            entry["action"] = "failed"
+            entry["error"] = str(e)
+            failures += 1
+            print(f"[{index}/{total} {pct:5.1f}%] fail {label}: {e}", file=sys.stderr)
+
+    for entry in plan:
+        entry.pop("_dest", None)
+        entry.pop("_url", None)
+    manifest["workspaces"] = plan
+
+    manifest_path = args.output / "manifest.json"
+    write_manifest(manifest_path, manifest)
+    if total:
+        elapsed = time.monotonic() - started
+        print(f"\nelapsed: {elapsed:.1f}s ({elapsed / total:.2f}s/file)")
+    print(f"manifest: {manifest_path}")
+    print(f"state versions seen: {len(plan)}, downloaded: {downloaded}, "
+          f"failed: {failures}, already present: {len(plan) - total}")
+    if failures:
         sys.exit(1)
 
 
