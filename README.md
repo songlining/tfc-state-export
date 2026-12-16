@@ -69,7 +69,9 @@ organisation, workspace, state serial, UTC creation time, state-version ID.
 
 `manifest.json` lists every state version seen, its organisation, workspace,
 state-version ID, serial, created-at, terraform version, local path and what
-the run did (`downloaded`, `exists`, `failed`).
+the run did (`downloaded`, `exists`, `failed`). Listing failures are recorded
+too, as records without a `state_version_id` and with `action: "failed"` and an
+`error` string.
 
 ## Progress output
 
@@ -85,7 +87,7 @@ phase 2/2: downloading 120 file(s) ...
 ...
 elapsed: 93.4s (0.78s/file)
 manifest: ./tfc-state-backups/manifest.json
-state versions seen: 126, downloaded: 120, failed: 0, already present: 6
+state versions seen: 126, downloaded: 120, failed: 0, already present: 6, listing errors: 0
 ```
 
 Phase 1 only lists state versions (fast, paginated) and reports the total; phase
@@ -101,9 +103,11 @@ idempotent: an existing file is skipped unless `--overwrite` is given.
 - State-version history: `GET /api/v2/state-versions?filter[workspace][name]=..&filter[organization][name]=..`
   (paginated). The per-workspace `/workspaces/:id/state-versions` path returns
   404 on some hosts, so the org-scoped filter is used instead.
-- Download: the state version's `hosted-state-download-url` redirects (302) to
-  a signed object URL; the `Authorization: Bearer` header is required on the
-  first request and is stripped automatically on the cross-host redirect so the
+- Download: the state version's `hosted-state-download-url` points at the API
+  host's `/api/state-versions/<sv-id>/hosted_state`, which redirects (302) to a
+  signed object-storage URL (some responses give that object URL directly).
+  The `Authorization: Bearer` header is only ever attached when the request URL
+  host matches the API host, and it is stripped on cross-host redirects, so the
   API token is never sent to the object-storage host.
 - State files can contain secrets. Treat the output directory as sensitive
   (it is gitignored here) and do not commit it.

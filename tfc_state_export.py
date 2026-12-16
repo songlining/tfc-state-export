@@ -194,7 +194,7 @@ def build_plan(client, args, patterns, manifest):
         started = time.monotonic()
         try:
             workspaces = list_workspaces(client, org, patterns)
-        except API_ERRORS as e:
+        except (*API_ERRORS, ValueError) as e:
             failures += 1
             print(f"[fail] {org}: listing workspaces failed: {e}", file=sys.stderr)
             manifest["workspaces"].append({
@@ -210,7 +210,7 @@ def build_plan(client, args, patterns, manifest):
         for ws_id, ws_name in sorted(workspaces, key=lambda w: w[1]):
             try:
                 versions = list_state_versions(client, org, ws_name)
-            except API_ERRORS as e:
+            except (*API_ERRORS, ValueError) as e:
                 failures += 1
                 manifest["workspaces"].append({
                     "organization": org, "workspace": ws_name,
@@ -227,9 +227,9 @@ def build_plan(client, args, patterns, manifest):
                 stamp = "".join(c for c in created[:19] if c.isdigit()) + "Z"
                 dest = (args.output / org / ws_name
                         / f"{org}_{ws_name}_serial-{serial}_{stamp}_{sv['id']}.tfstate")
-                # IBM Support's procedure (ibm17263856) downloads the state via
-                # /api/state-versions/<sv-id>/hosted_state; the API also hands
-                # out that URL as hosted-state-download-url.
+                # IBM Support ibm17263856 downloads state via the undocumented
+                # /api/state-versions/<sv-id>/hosted_state; used only as a
+                # fallback when the API omits hosted-state-download-url.
                 url = (a.get("hosted-state-download-url")
                        or f"{client.host}/api/state-versions/{sv['id']}/hosted_state")
                 plan.append({
@@ -296,8 +296,9 @@ def main():
     }
 
     print("phase 1/2: discovering state versions ...")
-    plan, failures, matched = build_plan(client, args, patterns, manifest)
-    if not matched and not plan:
+    plan, discovery_failures, matched = build_plan(client, args, patterns, manifest)
+    failures = discovery_failures
+    if not matched and not plan and not failures:
         die(f"no workspaces in {args.org} matched {patterns}", code=1)
 
     todo = []
@@ -312,11 +313,14 @@ def main():
     print(f"output: {args.output}")
     if args.dry_run:
         for entry in plan:
-            print(f"[dry-run] {entry['organization']}/{entry['workspace']} "
+            mark = "would-download" if entry in todo else "exists"
+            print(f"[dry-run] ({mark}) {entry['organization']}/{entry['workspace']} "
                   f"serial {entry['serial']} -> {entry['path']}")
-        manifest["workspaces"] = plan
         print(f"\nstate versions seen: {len(plan)}, would download: {len(todo)}, "
-              f"already present: {len(plan) - len(todo)}, dry-run: True")
+              f"already present: {len(plan) - len(todo)}, "
+              f"errors: {failures}, dry-run: True")
+        if failures:
+            sys.exit(1)
         return
 
     print(f"phase 2/2: downloading {len(todo)} file(s) ...")
@@ -350,7 +354,8 @@ def main():
         print(f"\nelapsed: {elapsed:.1f}s ({elapsed / total:.2f}s/file)")
     print(f"manifest: {manifest_path}")
     print(f"state versions seen: {len(plan)}, downloaded: {downloaded}, "
-          f"failed: {failures}, already present: {len(plan) - total}")
+          f"failed: {failures - discovery_failures}, already present: {len(plan) - total}, "
+          f"listing errors: {discovery_failures}")
     if failures:
         sys.exit(1)
 
