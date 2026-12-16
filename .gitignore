@@ -1,0 +1,5 @@
+tfc-state-backups/
+*.tfstate
+*.tfstate.part
+__pycache__/
+*.pyc
